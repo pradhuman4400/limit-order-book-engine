@@ -2,6 +2,7 @@
 
 A low-latency, single-threaded, deterministic in-memory exchange matching engine in C++20 designed to isolate and benchmark the exact performance impact of memory allocation, cache locality, intrusive data structures, order indexing, price-level lookup, and lock-free SPSC ingress/egress queues.
 
+Key Results (i5-13420H, C++20 -O3): 49.01 M ops/s (7.94× vs. STL, 32.2 ns P50) · 0 hot-path heap allocations (verified via global operator new override) · 184.6 ns end-to-end 3-thread SPSC wire RTT · 205k-cmd bit-for-bit differential fuzz across all 4 engines.
 ## Architecture
 
 ```mermaid
