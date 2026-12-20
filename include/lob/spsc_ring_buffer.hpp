@@ -13,13 +13,17 @@ namespace lob {
 //
 // Design highlights:
 //   - Power-of-two capacity (bitwise AND index masking, zero modulo).
+//   - Single cache-line slot (sizeof(Slot) == sizeof(T) when T is 64B-aligned) —
+//     NO redundant per-slot atomic sequence word because write_idx_ / read_idx_
+//     already establish full release/acquire happens-before ordering!
 //   - Strict cache-line isolation (alignas(64)) separating producer state,
-//     consumer state, and the ring slots to eliminate false sharing.
-//   - Cached remote head/tail indices so producer/consumer avoid reading the
-//     other core's atomic cache line on every operation (classic Rigtorp trick).
-//   - Monotonic sequence counter stamped by `try_push_seq` / verified via
-//     per-slot acquire/release ordering so consumers can assert zero drops
-//     and zero reordering.
+//     consumer state, and ring slots to eliminate false sharing.
+//   - Cached remote head/tail indices (Rigtorp trick) to minimize cross-core
+//     cache-line bouncing on steady-state pushes/pops.
+//   - Both single-item (try_push / try_pop) and batch (push_batch / pop_batch)
+//     wait-free APIs. Batch calls amortize the release store across a burst.
+//   - Monotonic 1-based sequence numbers returned directly from producer/consumer
+//     counters (zero extra cache line traffic).
 template <typename T, size_t Capacity>
 class SpscSeqRingBuffer {
 public:
@@ -30,18 +34,18 @@ public:
 
     static constexpr size_t kCapacity = Capacity;
     static constexpr size_t kMask     = Capacity - 1;
+    static constexpr size_t kSlotSize = sizeof(T);
 
     SpscSeqRingBuffer() {
-        slots_ = static_cast<Slot*>(
-            ::operator new(Capacity * sizeof(Slot), std::align_val_t{64}));
-        for (size_t i = 0; i < Capacity; ++i) {
-            slots_[i].seq.store(0, std::memory_order_relaxed);
-        }
+        constexpr size_t kAlign = alignof(T) > 64 ? alignof(T) : 64;
+        slots_ = static_cast<T*>(
+            ::operator new(Capacity * sizeof(T), std::align_val_t{kAlign}));
     }
 
     ~SpscSeqRingBuffer() {
         if (slots_ != nullptr) {
-            ::operator delete(slots_, Capacity * sizeof(Slot), std::align_val_t{64});
+            constexpr size_t kAlign = alignof(T) > 64 ? alignof(T) : 64;
+            ::operator delete(slots_, Capacity * sizeof(T), std::align_val_t{kAlign});
             slots_ = nullptr;
         }
     }
@@ -50,7 +54,7 @@ public:
     SpscSeqRingBuffer& operator=(const SpscSeqRingBuffer&) = delete;
 
     // Non-blocking wait-free enqueue. Returns false if full.
-    // Assigns strictly increasing 1-based sequence numbers across accepted items.
+    // Optionally outputs the strictly monotonic 1-based sequence number.
     [[nodiscard]] bool try_push(const T& item, uint64_t* assigned_seq = nullptr) noexcept {
         const size_t w = write_idx_.load(std::memory_order_relaxed);
         if (w - cached_read_ >= Capacity) [[unlikely]] {
@@ -60,19 +64,39 @@ public:
             }
         }
 
-        const uint64_t seq = w + 1;
-        Slot& slot = slots_[w & kMask];
-        slot.data = item;
-        slot.seq.store(seq, std::memory_order_release);
+        slots_[w & kMask] = item;
         write_idx_.store(w + 1, std::memory_order_release);
         if (assigned_seq != nullptr) {
-            *assigned_seq = seq;
+            *assigned_seq = static_cast<uint64_t>(w + 1);
         }
         return true;
     }
 
+    // Wait-free batch enqueue: writes up to `count` items and publishes with a
+    // single release store. Returns the number of items pushed.
+    [[nodiscard]] size_t push_batch(const T* items, size_t count,
+                                    uint64_t* first_seq = nullptr) noexcept {
+        if (count == 0) [[unlikely]] return 0;
+        const size_t w = write_idx_.load(std::memory_order_relaxed);
+        size_t avail = Capacity - (w - cached_read_);
+        if (avail < count) {
+            cached_read_ = read_idx_.load(std::memory_order_acquire);
+            avail = Capacity - (w - cached_read_);
+            if (avail == 0) return 0;
+        }
+        const size_t n = (count < avail) ? count : avail;
+        for (size_t i = 0; i < n; ++i) {
+            slots_[(w + i) & kMask] = items[i];
+        }
+        write_idx_.store(w + n, std::memory_order_release);
+        if (first_seq != nullptr) {
+            *first_seq = static_cast<uint64_t>(w + 1);
+        }
+        return n;
+    }
+
     // Non-blocking wait-free dequeue. Returns false if empty.
-    // Optionally returns the slot's sequence number for gap/order verification.
+    // Optionally outputs the strictly monotonic 1-based sequence number.
     [[nodiscard]] bool try_pop(T& out, uint64_t* out_seq = nullptr) noexcept {
         const size_t r = read_idx_.load(std::memory_order_relaxed);
         if (r == cached_write_) [[unlikely]] {
@@ -82,19 +106,35 @@ public:
             }
         }
 
-        Slot& slot = slots_[r & kMask];
-        const uint64_t expected_seq = r + 1;
-        const uint64_t observed_seq = slot.seq.load(std::memory_order_acquire);
-        if (observed_seq != expected_seq) [[unlikely]] {
-            return false;
-        }
-
-        out = slot.data;
+        out = slots_[r & kMask];
         read_idx_.store(r + 1, std::memory_order_release);
         if (out_seq != nullptr) {
-            *out_seq = observed_seq;
+            *out_seq = static_cast<uint64_t>(r + 1);
         }
         return true;
+    }
+
+    // Wait-free batch dequeue: reads up to `max_count` items and releases all
+    // slots with a single release store. Returns the number of items popped.
+    [[nodiscard]] size_t pop_batch(T* out, size_t max_count,
+                                   uint64_t* first_seq = nullptr) noexcept {
+        if (max_count == 0) [[unlikely]] return 0;
+        const size_t r = read_idx_.load(std::memory_order_relaxed);
+        size_t avail = cached_write_ - r;
+        if (avail < max_count) {
+            cached_write_ = write_idx_.load(std::memory_order_acquire);
+            avail = cached_write_ - r;
+            if (avail == 0) return 0;
+        }
+        const size_t n = (max_count < avail) ? max_count : avail;
+        for (size_t i = 0; i < n; ++i) {
+            out[i] = slots_[(r + i) & kMask];
+        }
+        read_idx_.store(r + n, std::memory_order_release);
+        if (first_seq != nullptr) {
+            *first_seq = static_cast<uint64_t>(r + 1);
+        }
+        return n;
     }
 
     [[nodiscard]] bool empty() const noexcept {
@@ -111,12 +151,7 @@ public:
     [[nodiscard]] static constexpr size_t capacity() noexcept { return Capacity; }
 
 private:
-    struct alignas(64) Slot {
-        std::atomic<uint64_t> seq{0};
-        T                     data{};
-    };
-
-    Slot* slots_ = nullptr;
+    T* slots_ = nullptr;
 
     // Producer-owned cache line
     alignas(64) std::atomic<size_t> write_idx_{0};

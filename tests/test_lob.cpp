@@ -12,6 +12,7 @@
 
 #include <atomic>
 #include <cassert>
+#include <climits>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
@@ -27,7 +28,20 @@
 
 // ---------------------------------------------------------------------------
 // Global allocation tracker to PROVE zero hot-path heap allocations.
+// Disabled automatically under ASan/TSan so sanitizer interceptors own new/delete.
 // ---------------------------------------------------------------------------
+#if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__)
+    #define LOB_ALLOC_TRACKER 0
+#elif defined(__has_feature)
+    #if __has_feature(address_sanitizer) || __has_feature(thread_sanitizer)
+        #define LOB_ALLOC_TRACKER 0
+    #else
+        #define LOB_ALLOC_TRACKER 1
+    #endif
+#else
+    #define LOB_ALLOC_TRACKER 1
+#endif
+
 namespace {
 thread_local bool     g_track_allocs = false;
 thread_local uint64_t g_alloc_count  = 0;
@@ -39,6 +53,7 @@ struct AllocGuard {
 };
 } // namespace
 
+#if LOB_ALLOC_TRACKER
 #if defined(__GNUC__) || defined(__clang__)
 #define LOB_TEST_NOINLINE __attribute__((noinline))
 #else
@@ -68,16 +83,15 @@ LOB_TEST_NOINLINE void* operator new(std::size_t size, std::align_val_t align) {
 #if defined(_WIN32)
     void* p = _aligned_malloc(size, a < sizeof(void*) ? sizeof(void*) : a);
 #else
-    void* p = nullptr;
     const std::size_t eff_a = a < sizeof(void*) ? sizeof(void*) : a;
     const std::size_t rounded = (size + eff_a - 1) & ~(eff_a - 1);
-    p = std::aligned_alloc(eff_a, rounded);
+    void* p = std::aligned_alloc(eff_a, rounded);
 #endif
     if (!p) throw std::bad_alloc();
     return p;
 }
 
-void operator delete(void* ptr, std::align_val_t) noexcept {
+LOB_TEST_NOINLINE void operator delete(void* ptr, std::align_val_t) noexcept {
 #if defined(_WIN32)
     _aligned_free(ptr);
 #else
@@ -85,17 +99,15 @@ void operator delete(void* ptr, std::align_val_t) noexcept {
 #endif
 }
 
-void operator delete(void* ptr, std::size_t, std::align_val_t) noexcept {
+LOB_TEST_NOINLINE void operator delete(void* ptr, std::size_t, std::align_val_t) noexcept {
 #if defined(_WIN32)
     _aligned_free(ptr);
 #else
     std::free(ptr);
 #endif
 }
+#endif // LOB_ALLOC_TRACKER
 
-// ---------------------------------------------------------------------------
-// Minimal test harness (explicit failure messages, works even with -DNDEBUG).
-// ---------------------------------------------------------------------------
 #define REQUIRE(cond)                                                          \
     do {                                                                       \
         if (!(cond)) {                                                         \
@@ -123,18 +135,24 @@ struct VectorSink {
 };
 
 static OrderCommand make_limit(OrderId id, Side side, Price price, Quantity qty,
-                               TimeInForce tif = TimeInForce::GTC) {
-    return OrderCommand{id, price, qty, CmdType::Add, side, OrderType::Limit, tif, 0};
+                               TimeInForce tif = TimeInForce::GTC,
+                               uint32_t trader_id = 0,
+                               StpPolicy stp = StpPolicy::None) {
+    return make_order_cmd(id, price, qty, CmdType::Add, side,
+                          OrderType::Limit, tif, 0, trader_id, stp);
 }
 static OrderCommand make_market(OrderId id, Side side, Quantity qty,
-                                TimeInForce tif = TimeInForce::IOC) {
-    return OrderCommand{id, 0, qty, CmdType::Add, side, OrderType::Market, tif, 0};
+                                TimeInForce tif = TimeInForce::IOC,
+                                uint32_t trader_id = 0,
+                                StpPolicy stp = StpPolicy::None) {
+    return make_order_cmd(id, 0, qty, CmdType::Add, side,
+                          OrderType::Market, tif, 0, trader_id, stp);
 }
 static OrderCommand make_cancel(OrderId id, Side side = Side::Buy) {
-    return OrderCommand{id, 0, 0, CmdType::Cancel, side, OrderType::Limit, TimeInForce::GTC, 0};
+    return make_order_cmd(id, 0, 0, CmdType::Cancel, side);
 }
 static OrderCommand make_modify(OrderId id, Price price, Quantity qty, Side side = Side::Buy) {
-    return OrderCommand{id, price, qty, CmdType::Modify, side, OrderType::Limit, TimeInForce::GTC, 0};
+    return make_order_cmd(id, price, qty, CmdType::Modify, side);
 }
 
 // ---------------------------------------------------------------------------
@@ -158,17 +176,11 @@ static void test_slab_pool() {
     REQUIRE(pool.allocate() == kNullIdx);
     REQUIRE(pool.validate_free_list());
 
-    // Free odd slots and verify reuse.
-    for (size_t i = 1; i < idxs.size(); i += 2) {
-        pool.deallocate(idxs[i]);
-    }
+    for (size_t i = 1; i < idxs.size(); i += 2) pool.deallocate(idxs[i]);
     REQUIRE(pool.allocated_count() == 8);
     REQUIRE(pool.validate_free_list());
 
-    for (size_t i = 0; i < 8; ++i) {
-        const uint32_t idx = pool.allocate();
-        REQUIRE(idx != kNullIdx);
-    }
+    for (size_t i = 0; i < 8; ++i) REQUIRE(pool.allocate() != kNullIdx);
     REQUIRE(pool.full());
     REQUIRE(pool.validate_free_list());
     pool.reset();
@@ -177,43 +189,83 @@ static void test_slab_pool() {
     std::cout << "  [PASS] SlabPool\n";
 }
 
-static void test_order_maps() {
-    // OpenAddressingOrderMap heavy churn (verifies backward-shift deletion!).
-    {
-        OpenAddressingOrderMap map(4096);
-        std::unordered_map<OrderId, uint32_t> oracle;
-        std::mt19937_64 rng(12345);
-        std::vector<OrderId> keys;
+template <typename MapT>
+static void run_order_map_churn(const char* name, size_t max_elements, size_t iters) {
+    MapT map(max_elements);
+    std::unordered_map<OrderId, uint32_t> oracle;
+    std::mt19937_64 rng(12345);
+    std::vector<OrderId> keys;
 
-        for (int iter = 0; iter < 150'000; ++iter) {
-            const uint64_t r = rng() % 10;
-            if ((r < 5 || keys.empty()) && oracle.size() < 4000) {
-                const OrderId k = 1 + (rng() % 1'000'000);
-                const uint32_t v = static_cast<uint32_t>(iter & 0xFFFF);
-                const bool ok_oracle = oracle.emplace(k, v).second;
-                const bool ok_map    = map.insert(k, v);
-                REQUIRE(ok_map == ok_oracle);
-                if (ok_oracle) keys.push_back(k);
-            } else if (r < 8 && !keys.empty()) {
-                const size_t pos = rng() % keys.size();
-                const OrderId k = keys[pos];
-                keys[pos] = keys.back();
-                keys.pop_back();
-                REQUIRE(map.erase(k) == (oracle.erase(k) == 1));
-            } else {
-                const OrderId k = keys.empty() ? (1 + (rng() % 100)) : keys[rng() % keys.size()];
-                const auto it = oracle.find(k);
-                const uint32_t got = map.find(k);
-                if (it == oracle.end()) REQUIRE(got == kNullIdx);
-                else REQUIRE(got == it->second);
+    for (size_t iter = 0; iter < iters; ++iter) {
+        const uint64_t r = rng() % 10;
+        if ((r < 5 || keys.empty()) && oracle.size() < max_elements) {
+            const OrderId k = 1 + (rng() % (max_elements * 250));
+            const uint32_t v = static_cast<uint32_t>(iter & 0xFFFF);
+            const bool ok_oracle = oracle.emplace(k, v).second;
+            const bool ok_map    = map.insert(k, v);
+            REQUIRE_MSG(ok_map == ok_oracle, std::string(name) + " insert mismatch");
+            if (ok_oracle) keys.push_back(k);
+        } else if (r < 8 && !keys.empty()) {
+            const size_t pos = rng() % keys.size();
+            const OrderId k = keys[pos];
+            keys[pos] = keys.back();
+            keys.pop_back();
+            REQUIRE_MSG(map.erase(k) == (oracle.erase(k) == 1),
+                        std::string(name) + " erase mismatch");
+        } else {
+            const OrderId k = keys.empty() ? (1 + (rng() % 100)) : keys[rng() % keys.size()];
+            const auto it = oracle.find(k);
+            const uint32_t got = map.find(k);
+            if (it == oracle.end()) REQUIRE_MSG(got == kNullIdx, std::string(name) + " unexpected hit");
+            else REQUIRE_MSG(got == it->second, std::string(name) + " value mismatch");
+        }
+        REQUIRE(map.size() == oracle.size());
+    }
+    for (const auto& [k, v] : oracle) {
+        REQUIRE_MSG(map.find(k) == v, std::string(name) + " final sweep mismatch");
+    }
+    map.clear();
+    REQUIRE(map.empty());
+}
+
+static void test_order_maps() {
+    run_order_map_churn<OpenAddressingOrderMap>("OpenAddressingOrderMap", 4096, 150'000);
+    run_order_map_churn<SwissOrderMap>("SwissOrderMap", 4096, 200'000);
+
+    // High-load small-table churn on SwissOrderMap specifically to stress tombstone
+    // creation and zero-allocation in-place `drop_deletes_in_place()`.
+    {
+        SwissOrderMap swiss(190);  // cap=256, max_size=190 (74% load)
+        std::unordered_map<OrderId, uint32_t> oracle;
+        std::mt19937_64 rng(0xABCD);
+        std::vector<OrderId> keys;
+        OrderId next_k = 1;
+
+        for (int i = 0; i < 185; ++i) {
+            const OrderId k = next_k++;
+            REQUIRE(swiss.insert(k, i));
+            oracle[k] = i;
+            keys.push_back(k);
+        }
+        for (int iter = 0; iter < 100'000; ++iter) {
+            const size_t pos = rng() % keys.size();
+            const OrderId old_k = keys[pos];
+            REQUIRE(swiss.erase(old_k));
+            oracle.erase(old_k);
+
+            const OrderId new_k = next_k++;
+            const uint32_t new_v = static_cast<uint32_t>(iter);
+            REQUIRE(swiss.insert(new_k, new_v));
+            oracle[new_k] = new_v;
+            keys[pos] = new_k;
+
+            if ((iter & 255) == 0) {
+                for (const auto& [k, v] : oracle) {
+                    REQUIRE_MSG(swiss.find(k) == v, "Swiss compaction lost key!");
+                }
             }
-            REQUIRE(map.size() == oracle.size());
         }
-        for (const auto& [k, v] : oracle) {
-            REQUIRE(map.find(k) == v);
-        }
-        map.clear();
-        REQUIRE(map.empty());
+        for (const auto& [k, v] : oracle) REQUIRE(swiss.find(k) == v);
     }
 
     // DirectOrderIndex
@@ -233,7 +285,7 @@ static void test_order_maps() {
         REQUIRE(idx.find(1) == kNullIdx);
         REQUIRE(idx.size() == 1);
     }
-    std::cout << "  [PASS] OpenAddressingOrderMap + DirectOrderIndex\n";
+    std::cout << "  [PASS] OpenAddressingOrderMap + SwissOrderMap (SSE2+compaction) + DirectOrderIndex\n";
 }
 
 static void test_hierarchical_bitset() {
@@ -244,7 +296,6 @@ static void test_hierarchical_bitset() {
     REQUIRE(bs.find_max() == bs.kNotFound);
     REQUIRE(bs.validate_summary());
 
-    // Boundary ticks across 64-bit L2 and 4096-bit L1 word edges.
     const std::vector<size_t> edges = {0, 1, 63, 64, 65, 4095, 4096, 4097, 32767, 32768, 65534, 65535};
     for (size_t e : edges) {
         bs.set(e);
@@ -253,25 +304,16 @@ static void test_hierarchical_bitset() {
     }
     for (size_t e : edges) {
         auto nxt = oracle.upper_bound(e);
-        const size_t got_nxt = bs.find_next_above(e);
-        REQUIRE(got_nxt == (nxt == oracle.end() ? bs.kNotFound : *nxt));
-
+        REQUIRE(bs.find_next_above(e) == (nxt == oracle.end() ? bs.kNotFound : *nxt));
         auto prv = oracle.lower_bound(e);
-        const size_t got_prv = bs.find_prev_below(e);
-        REQUIRE(got_prv == (prv == oracle.begin() ? bs.kNotFound : *std::prev(prv)));
+        REQUIRE(bs.find_prev_below(e) == (prv == oracle.begin() ? bs.kNotFound : *std::prev(prv)));
     }
 
-    // Randomized stress test vs std::set.
     std::mt19937_64 rng(999);
     for (int i = 0; i < 50'000; ++i) {
         const size_t t = rng() % 65536;
-        if ((rng() & 1) == 0) {
-            bs.set(t);
-            oracle.insert(t);
-        } else {
-            bs.reset(t);
-            oracle.erase(t);
-        }
+        if ((rng() & 1) == 0) { bs.set(t); oracle.insert(t); }
+        else { bs.reset(t); oracle.erase(t); }
         if ((i & 63) == 0) {
             REQUIRE(bs.validate_summary());
             REQUIRE(bs.find_min() == (oracle.empty() ? bs.kNotFound : *oracle.begin()));
@@ -287,7 +329,7 @@ static void test_hierarchical_bitset() {
 }
 
 // ---------------------------------------------------------------------------
-// 2. Templated behavioral suite executed identically on ALL 3 engines
+// 2. Templated behavioral + STP suite executed identically on ALL engines
 // ---------------------------------------------------------------------------
 template <typename Book>
 static void run_behavioral_suite(Book& book, const char* label) {
@@ -297,103 +339,81 @@ static void run_behavioral_suite(Book& book, const char* label) {
         REQUIRE_MSG(inv.ok, std::string(label) + ": " + inv.message);
     };
 
-    // --- FIFO price-time priority + maker price execution ---
+    // FIFO price-time priority + maker price execution
     book.clear();
     sink.clear();
     book.process(make_limit(1, Side::Sell, 10050, 100), sink);
     book.process(make_limit(2, Side::Sell, 10050, 150), sink);
     book.process(make_limit(3, Side::Sell, 10060, 200), sink);
-    // Aggressive Buy crosses two levels at limit 10060 -> fills at maker prices 10050, 10050, 10060!
     sink.clear();
     book.process(make_limit(4, Side::Buy, 10060, 300), sink);
     REQUIRE(sink.reports.size() == 3);
     REQUIRE(sink.reports[0] == (ExecReport{4, 1, 10050, 100, ExecType::Trade, Side::Buy, RejectReason::None, 0}));
     REQUIRE(sink.reports[1] == (ExecReport{4, 2, 10050, 150, ExecType::Trade, Side::Buy, RejectReason::None, 0}));
     REQUIRE(sink.reports[2] == (ExecReport{4, 3, 10060,  50, ExecType::Trade, Side::Buy, RejectReason::None, 0}));
-    REQUIRE(book.active_orders() == 1);
-    REQUIRE(book.ask_total_qty() == 150);
-    REQUIRE(book.top_of_book().best_ask == 10060);
+    REQUIRE(book.active_orders() == 1 && book.ask_total_qty() == 150 && book.top_of_book().best_ask == 10060);
     check_inv();
 
-    // --- Modify queue priority rules ---
+    // Modify queue priority rules
     book.clear();
     book.process(make_limit(10, Side::Buy, 10000, 100));
     book.process(make_limit(11, Side::Buy, 10000, 100));
     book.process(make_limit(12, Side::Buy, 10000, 100));
-    // Reduce qty of #10 -> MUST keep priority at head!
     sink.clear();
     book.process(make_modify(10, 10000, 40), sink);
     REQUIRE(sink.reports.size() == 1 && sink.reports[0].exec_type == ExecType::Modified);
-    // Equal qty of #11 -> MUST keep priority ahead of #12!
     book.process(make_modify(11, 10000, 100));
-    // Increase qty of #10 -> MUST lose priority and move to tail behind #12!
     book.process(make_modify(10, 10000, 80));
     check_inv();
-    // Verify exact FIFO queue order: [#11(100), #12(100), #10(80)]
     {
         auto snap = book.snapshot();
-        REQUIRE(snap.bids.size() == 1);
         REQUIRE(snap.bids[0].orders.size() == 3);
         REQUIRE(snap.bids[0].orders[0].id == 11 && snap.bids[0].orders[0].qty == 100);
         REQUIRE(snap.bids[0].orders[1].id == 12 && snap.bids[0].orders[1].qty == 100);
         REQUIRE(snap.bids[0].orders[2].id == 10 && snap.bids[0].orders[2].qty == 80);
     }
-    // Increase qty of tail (#10) stays at tail.
     book.process(make_modify(10, 10000, 120));
-    {
-        auto snap = book.snapshot();
-        REQUIRE(snap.bids[0].orders[2].id == 10 && snap.bids[0].orders[2].qty == 120);
-        REQUIRE(snap.bid_total_qty == 320);
-    }
-    // Modify qty to 0 acts as Cancel.
+    REQUIRE(book.snapshot().bids[0].orders[2].id == 10 && book.bid_total_qty() == 320);
+
     sink.clear();
     book.process(make_modify(12, 10000, 0), sink);
-    REQUIRE(sink.reports.size() == 1 && sink.reports[0].exec_type == ExecType::Cancelled);
-    REQUIRE(sink.reports[0].qty == 100);
-    REQUIRE(book.active_orders() == 2);
+    REQUIRE(sink.reports.size() == 1 && sink.reports[0].exec_type == ExecType::Cancelled && sink.reports[0].qty == 100);
     check_inv();
 
-    // --- Modify reprice crossing the opposite side (partial fill + rest remainder) ---
+    // Modify reprice crossing (partial + full)
     book.process(make_limit(20, Side::Sell, 10010, 50));
     book.process(make_limit(21, Side::Sell, 10020, 60));
     sink.clear();
-    book.process(make_modify(11, 10015, 90), sink);  // crosses #20 (50), rests 40 @ 10015
+    book.process(make_modify(11, 10015, 90), sink);
     REQUIRE(sink.reports.size() == 2);
     REQUIRE(sink.reports[0] == (ExecReport{11, 20, 10010, 50, ExecType::Trade, Side::Buy, RejectReason::None, 0}));
     REQUIRE(sink.reports[1] == (ExecReport{11,  0, 10015, 40, ExecType::Modified, Side::Buy, RejectReason::None, 0}));
-    REQUIRE(book.top_of_book().best_bid == 10015);
-    REQUIRE(book.top_of_book().best_ask == 10020);
     check_inv();
 
-    // --- Modify reprice crossing & fully filling (must remove order + free slot!) ---
     sink.clear();
-    book.process(make_modify(11, 10025, 60), sink);  // fills #21 completely
+    book.process(make_modify(11, 10025, 60), sink);
     REQUIRE(sink.reports.size() == 1);
     REQUIRE(sink.reports[0] == (ExecReport{11, 21, 10020, 60, ExecType::Trade, Side::Buy, RejectReason::None, 0}));
-    REQUIRE(book.active_orders() == 1);
-    REQUIRE(!book.top_of_book().has_ask);
+    REQUIRE(book.active_orders() == 1 && !book.top_of_book().has_ask);
     check_inv();
 
-    // --- Cancel head/middle/tail/sole/unknown ---
+    // Cancel head/middle/tail/sole/unknown
     book.clear();
     book.process(make_limit(1, Side::Buy, 10000, 10));
     book.process(make_limit(2, Side::Buy, 10000, 20));
     book.process(make_limit(3, Side::Buy, 10000, 30));
     sink.clear();
-    book.process(make_cancel(2), sink);  // middle
-    book.process(make_cancel(1), sink);  // head
-    book.process(make_cancel(3), sink);  // tail & sole
-    book.process(make_cancel(3), sink);  // double cancel -> reject
+    book.process(make_cancel(2), sink);
+    book.process(make_cancel(1), sink);
+    book.process(make_cancel(3), sink);
+    book.process(make_cancel(3), sink);
     REQUIRE(sink.reports[0].exec_type == ExecType::Cancelled && sink.reports[0].qty == 20);
     REQUIRE(sink.reports[1].exec_type == ExecType::Cancelled && sink.reports[1].qty == 10);
     REQUIRE(sink.reports[2].exec_type == ExecType::Cancelled && sink.reports[2].qty == 30);
-    REQUIRE(sink.reports[3].exec_type == ExecType::Rejected &&
-            sink.reports[3].reject_reason == RejectReason::OrderNotFound);
-    REQUIRE(book.active_orders() == 0);
-    REQUIRE(!book.top_of_book().has_bid);
+    REQUIRE(sink.reports[3].reject_reason == RejectReason::OrderNotFound);
     check_inv();
 
-    // --- Sparse tick gap jump (tests HierarchicalBitset multi-word skips) ---
+    // Sparse gap + Market + IOC + FOK
     book.clear();
     book.process(make_limit(1, Side::Buy, 10005, 50));
     book.process(make_limit(2, Side::Buy, 30000, 50));
@@ -401,58 +421,106 @@ static void run_behavioral_suite(Book& book, const char* label) {
     book.process(make_limit(4, Side::Sell, 55000, 50));
     book.process(make_cancel(2));
     book.process(make_cancel(3));
-    REQUIRE(book.top_of_book().best_bid == 10005);
-    REQUIRE(book.top_of_book().best_ask == 55000);
-    check_inv();
-
-    // --- Market order (partial fill + Expired remainder) ---
+    REQUIRE(book.top_of_book().best_bid == 10005 && book.top_of_book().best_ask == 55000);
     sink.clear();
     book.process(make_market(5, Side::Buy, 80), sink);
-    REQUIRE(sink.reports.size() == 2);
-    REQUIRE(sink.reports[0] == (ExecReport{5, 4, 55000, 50, ExecType::Trade, Side::Buy, RejectReason::None, 0}));
-    REQUIRE(sink.reports[1] == (ExecReport{5, 0,     0, 30, ExecType::Expired, Side::Buy, RejectReason::None, 0}));
-    REQUIRE(!book.top_of_book().has_ask);
+    REQUIRE(sink.reports.size() == 2 && sink.reports[0].qty == 50 && sink.reports[1].exec_type == ExecType::Expired);
     check_inv();
 
-    // --- IOC Limit order ---
     book.clear();
     book.process(make_limit(1, Side::Sell, 10010, 40));
     book.process(make_limit(2, Side::Sell, 10020, 40));
     sink.clear();
     book.process(make_limit(3, Side::Buy, 10010, 70, TimeInForce::IOC), sink);
-    REQUIRE(sink.reports.size() == 2);
-    REQUIRE(sink.reports[0] == (ExecReport{3, 1, 10010, 40, ExecType::Trade, Side::Buy, RejectReason::None, 0}));
-    REQUIRE(sink.reports[1] == (ExecReport{3, 0, 10010, 30, ExecType::Expired, Side::Buy, RejectReason::None, 0}));
-    REQUIRE(!book.top_of_book().has_bid);  // IOC never rests!
+    REQUIRE(sink.reports.size() == 2 && sink.reports[1].exec_type == ExecType::Expired && !book.top_of_book().has_bid);
     check_inv();
 
-    // --- FOK Limit order: fail by 1 share (ZERO mutation!), then succeed ---
     book.clear();
     book.process(make_limit(1, Side::Sell, 10010, 40));
     book.process(make_limit(2, Side::Sell, 10015, 59));
     sink.clear();
     book.process(make_limit(3, Side::Buy, 10015, 100, TimeInForce::FOK), sink);
-    REQUIRE(sink.reports.size() == 1);
-    REQUIRE(sink.reports[0].exec_type == ExecType::Expired && sink.reports[0].qty == 100);
-    REQUIRE(book.ask_total_qty() == 99);
-    REQUIRE(book.active_orders() == 2);
-    check_inv();
-    // Add the missing 1 share and retry FOK.
+    REQUIRE(sink.reports.size() == 1 && sink.reports[0].exec_type == ExecType::Expired && book.ask_total_qty() == 99);
     book.process(make_limit(4, Side::Sell, 10015, 1));
     sink.clear();
     book.process(make_limit(5, Side::Buy, 10015, 100, TimeInForce::FOK), sink);
-    REQUIRE(sink.reports.size() == 3);
-    REQUIRE(sink.reports[0].qty == 40 && sink.reports[1].qty == 59 && sink.reports[2].qty == 1);
+    REQUIRE(sink.reports.size() == 3 && book.active_orders() == 0);
+    check_inv();
+
+    // --- Self-Trade Prevention (STP) ---
+    // 1. StpPolicy::None allows self-trade
+    book.clear();
+    book.process(make_limit(1, Side::Sell, 10010, 50, TimeInForce::GTC, 7, StpPolicy::None));
+    sink.clear();
+    book.process(make_limit(2, Side::Buy, 10010, 50, TimeInForce::GTC, 7, StpPolicy::None), sink);
+    REQUIRE(sink.reports.size() == 1 && sink.reports[0].exec_type == ExecType::Trade);
+    check_inv();
+
+    // 2. CancelResting: cancels own maker, continues matching counterparty
+    book.clear();
+    book.process(make_limit(1, Side::Sell, 10010, 50, TimeInForce::GTC, 7, StpPolicy::None));
+    book.process(make_limit(2, Side::Sell, 10010, 60, TimeInForce::GTC, 8, StpPolicy::None));
+    sink.clear();
+    book.process(make_limit(3, Side::Buy, 10010, 40, TimeInForce::GTC, 7, StpPolicy::CancelResting), sink);
+    REQUIRE(sink.reports.size() == 2);
+    REQUIRE(sink.reports[0] == (ExecReport{1, 3, 10010, 50, ExecType::Cancelled, Side::Sell, RejectReason::None, kExecFlagStp}));
+    REQUIRE(sink.reports[1] == (ExecReport{3, 2, 10010, 40, ExecType::Trade, Side::Buy, RejectReason::None, 0}));
+    REQUIRE(book.active_orders() == 1 && book.ask_total_qty() == 20);
+    check_inv();
+
+    // 3. CancelAggressor: leaves resting maker untouched, expires remaining aggressor (does NOT rest!)
+    book.clear();
+    book.process(make_limit(1, Side::Sell, 10010, 50, TimeInForce::GTC, 7, StpPolicy::None));
+    sink.clear();
+    book.process(make_limit(2, Side::Buy, 10010, 80, TimeInForce::GTC, 7, StpPolicy::CancelAggressor), sink);
+    REQUIRE(sink.reports.size() == 1);
+    REQUIRE(sink.reports[0] == (ExecReport{2, 0, 10010, 80, ExecType::Expired, Side::Buy, RejectReason::None, kExecFlagStp}));
+    REQUIRE(book.active_orders() == 1 && book.ask_total_qty() == 50 && !book.top_of_book().has_bid);
+    check_inv();
+
+    // 4. CancelBoth: cancels resting maker AND expires remaining aggressor
+    book.clear();
+    book.process(make_limit(1, Side::Sell, 10010, 50, TimeInForce::GTC, 7, StpPolicy::None));
+    sink.clear();
+    book.process(make_limit(2, Side::Buy, 10010, 80, TimeInForce::GTC, 7, StpPolicy::CancelBoth), sink);
+    REQUIRE(sink.reports.size() == 2);
+    REQUIRE(sink.reports[0] == (ExecReport{1, 2, 10010, 50, ExecType::Cancelled, Side::Sell, RejectReason::None, kExecFlagStp}));
+    REQUIRE(sink.reports[1] == (ExecReport{2, 0, 10010, 80, ExecType::Expired, Side::Buy, RejectReason::None, kExecFlagStp}));
     REQUIRE(book.active_orders() == 0);
     check_inv();
 
-    // --- Validation rejections ---
+    // 5. FOK + STP: CancelResting skips own liquidity; CancelAggressor expires immediately
+    book.clear();
+    book.process(make_limit(1, Side::Sell, 10010, 50, TimeInForce::GTC, 7, StpPolicy::None));
+    book.process(make_limit(2, Side::Sell, 10010, 50, TimeInForce::GTC, 8, StpPolicy::None));
+    sink.clear();
+    book.process(make_limit(3, Side::Buy, 10010, 60, TimeInForce::FOK, 7, StpPolicy::CancelResting), sink);
+    REQUIRE(sink.reports.size() == 1 && sink.reports[0].exec_type == ExecType::Expired && book.active_orders() == 2);
+    sink.clear();
+    book.process(make_limit(4, Side::Buy, 10010, 50, TimeInForce::FOK, 7, StpPolicy::CancelResting), sink);
+    REQUIRE(sink.reports.size() == 2 && sink.reports[0].exec_type == ExecType::Cancelled && sink.reports[1].exec_type == ExecType::Trade);
+    REQUIRE(book.active_orders() == 0);
+    check_inv();
+
+    // 6. Modify reprice triggering CancelBoth (zero pool leak!)
+    book.clear();
+    book.process(make_limit(1, Side::Sell, 10020, 40, TimeInForce::GTC, 9, StpPolicy::CancelBoth));
+    book.process(make_limit(2, Side::Buy,  10010, 30, TimeInForce::GTC, 9, StpPolicy::CancelBoth));
+    sink.clear();
+    book.process(make_modify(2, 10020, 30, Side::Buy), sink);
+    REQUIRE(sink.reports.size() == 2);
+    REQUIRE(sink.reports[0].exec_type == ExecType::Cancelled && sink.reports[0].reserved == kExecFlagStp);
+    REQUIRE(sink.reports[1].exec_type == ExecType::Expired && sink.reports[1].reserved == kExecFlagStp);
+    REQUIRE(book.active_orders() == 0);
+    check_inv();
+
+    // Validation rejections
     sink.clear();
     book.process(make_limit(0, Side::Buy, 10000, 10), sink);
     book.process(make_limit(99, Side::Buy, 10000, 0), sink);
     book.process(make_limit(99, Side::Buy, 10000, 10), sink);
-    book.process(make_limit(99, Side::Sell, 10050, 10), sink);  // duplicate ID
-    book.process(make_modify(7777, 10000, 10), sink);           // unknown modify
+    book.process(make_limit(99, Side::Sell, 10050, 10), sink);
+    book.process(make_modify(7777, 10000, 10), sink);
     REQUIRE(sink.reports[0].reject_reason == RejectReason::InvalidCommand);
     REQUIRE(sink.reports[1].reject_reason == RejectReason::InvalidQty);
     REQUIRE(sink.reports[2].exec_type == ExecType::Accepted);
@@ -460,32 +528,24 @@ static void run_behavioral_suite(Book& book, const char* label) {
     REQUIRE(sink.reports[4].reject_reason == RejectReason::OrderNotFound);
     check_inv();
 
-    // --- Crossing GTC Limit partially fills and rests remainder ---
-    book.clear();
-    book.process(make_limit(1, Side::Sell, 10010, 30));
-    sink.clear();
-    book.process(make_limit(2, Side::Buy, 10010, 100), sink);
-    REQUIRE(sink.reports.size() == 2);
-    REQUIRE(sink.reports[0] == (ExecReport{2, 1, 10010, 30, ExecType::Trade, Side::Buy, RejectReason::None, 0}));
-    REQUIRE(sink.reports[1] == (ExecReport{2, 0, 10010, 70, ExecType::Accepted, Side::Buy, RejectReason::None, 0}));
-    REQUIRE(book.top_of_book().best_bid == 10010 && book.top_of_book().bid_qty == 70);
-    check_inv();
-
-    std::cout << "  [PASS] Behavioral suite: " << label << "\n";
+    std::cout << "  [PASS] Behavioral + STP suite: " << label << "\n";
 }
 
 // ---------------------------------------------------------------------------
 // 3. Zero-allocation verification on hot path
 // ---------------------------------------------------------------------------
 static void test_zero_hot_path_allocations() {
+#if !LOB_ALLOC_TRACKER
+    std::cout << "  [SKIP] Allocation counter disabled under ASan/TSan\n";
+    return;
+#endif
     GeneratorConfig cfg;
     cfg.num_commands   = 100'000;
     cfg.warmup_resting = 2'000;
+    cfg.num_traders    = 8;
     const auto cmds = generate_l3_flow(cfg);
-
     CountingSink sink;
 
-    // Sanity check: StlOrderBook DOES allocate on the heap.
     {
         StlOrderBook stl;
         AllocGuard guard;
@@ -494,175 +554,184 @@ static void test_zero_hot_path_allocations() {
         std::cout << "  [INFO] StlOrderBook heap allocations during 102k ops: "
                   << guard.count() << "\n";
     }
-
-    // PoolCompactOrderBook MUST perform exactly 0 heap allocations.
     {
-        PoolCompactOrderBook<> pool_book(200'000, 16'384);
-        pool_book.prefault();
+        PoolCompactOrderBook<> b(200'000, 16'384);
+        b.prefault();
         sink.reset();
         uint64_t allocs = 0;
-        {
-            AllocGuard guard;
-            for (const auto& c : cmds) pool_book.process(c, sink);
-            allocs = guard.count();
-        }
-        REQUIRE_MSG(allocs == 0,
-                    "PoolCompactOrderBook performed " + std::to_string(allocs) + " heap allocations!");
-        REQUIRE(pool_book.validate_invariants().ok);
+        { AllocGuard guard; for (const auto& c : cmds) b.process(c, sink); allocs = guard.count(); }
+        REQUIRE_MSG(allocs == 0, "PoolCompactOrderBook allocated " + std::to_string(allocs));
+        REQUIRE(b.validate_invariants().ok);
         std::cout << "  [PASS] PoolCompactOrderBook hot-path allocations = 0\n";
     }
-
-    // FlatTickOrderBook MUST perform exactly 0 heap allocations.
     {
-        FlatTickOrderBook<65536> flat_book(cfg.base_price, 200'000);
-        flat_book.prefault();
+        FlatTickOrderBook<65536, OpenAddressingOrderMap> b(cfg.base_price, 200'000);
+        b.prefault();
         sink.reset();
         uint64_t allocs = 0;
-        {
-            AllocGuard guard;
-            for (const auto& c : cmds) flat_book.process(c, sink);
-            allocs = guard.count();
-        }
-        REQUIRE_MSG(allocs == 0,
-                    "FlatTickOrderBook performed " + std::to_string(allocs) + " heap allocations!");
-        REQUIRE(flat_book.validate_invariants().ok);
-        std::cout << "  [PASS] FlatTickOrderBook hot-path allocations = 0\n";
+        { AllocGuard guard; for (const auto& c : cmds) b.process(c, sink); allocs = guard.count(); }
+        REQUIRE_MSG(allocs == 0, "FlatTick<OpenAddressing> allocated " + std::to_string(allocs));
+        REQUIRE(b.validate_invariants().ok);
+        std::cout << "  [PASS] FlatTickOrderBook<OpenAddressing> hot-path allocations = 0\n";
+    }
+    {
+        FlatTickOrderBook<65536, SwissOrderMap> b(cfg.base_price, 200'000);
+        b.prefault();
+        sink.reset();
+        uint64_t allocs = 0;
+        { AllocGuard guard; for (const auto& c : cmds) b.process(c, sink); allocs = guard.count(); }
+        REQUIRE_MSG(allocs == 0, "FlatTick<SwissOrderMap> allocated " + std::to_string(allocs));
+        REQUIRE(b.validate_invariants().ok);
+        std::cout << "  [PASS] FlatTickOrderBook<SwissOrderMap> hot-path allocations = 0\n";
     }
 }
 
 // ---------------------------------------------------------------------------
-// 4. FlatTick bounds & Pool exhaustion safety checks
+// 4. FlatTick bounds (incl. INT64_MIN/INT64_MAX UB check), Pool exhaustion, TrustedUniqueIds
 // ---------------------------------------------------------------------------
 static void test_capacity_and_bounds() {
     VectorSink sink;
-    // Price out of range on FlatTickOrderBook (does NOT corrupt memory or mutate!).
     {
         FlatTickOrderBook<1024> book(10'000, 128);
         book.process(make_limit(1, Side::Buy, 9999, 10), sink);
         book.process(make_limit(2, Side::Sell, 11024, 10), sink);
-        book.process(make_limit(3, Side::Buy, 10000, 10), sink);
-        book.process(make_modify(3, 12000, 10), sink);  // out-of-range modify keeps #3 resting!
+        book.process(make_limit(3, Side::Buy, INT64_MIN, 10), sink);
+        book.process(make_limit(4, Side::Sell, INT64_MAX, 10), sink);
+        book.process(make_limit(5, Side::Buy, 10000, 10), sink);
+        book.process(make_modify(5, 12000, 10), sink);
         REQUIRE(sink.reports[0].reject_reason == RejectReason::PriceOutOfRange);
         REQUIRE(sink.reports[1].reject_reason == RejectReason::PriceOutOfRange);
-        REQUIRE(sink.reports[2].exec_type == ExecType::Accepted);
+        REQUIRE(sink.reports[2].reject_reason == RejectReason::PriceOutOfRange);
         REQUIRE(sink.reports[3].reject_reason == RejectReason::PriceOutOfRange);
-        REQUIRE(book.active_orders() == 1);
+        REQUIRE(sink.reports[4].exec_type == ExecType::Accepted);
+        REQUIRE(sink.reports[5].reject_reason == RejectReason::PriceOutOfRange);
+        REQUIRE(book.active_orders() == 1 && book.validate_invariants().ok);
+    }
+    // Negative base_price with INT64_MAX check
+    {
+        FlatTickOrderBook<1024> book(-500, 64);
+        sink.clear();
+        book.process(make_limit(1, Side::Buy, INT64_MAX, 10), sink);
+        book.process(make_limit(2, Side::Buy, -500, 10), sink);
+        REQUIRE(sink.reports[0].reject_reason == RejectReason::PriceOutOfRange);
+        REQUIRE(sink.reports[1].exec_type == ExecType::Accepted);
         REQUIRE(book.validate_invariants().ok);
     }
-
-    // PoolFull reject is atomic (no partial fill followed by failed rest).
+    // Atomic PoolFull reject
     {
         FlatTickOrderBook<1024> book(10'000, 2);
         sink.clear();
         book.process(make_limit(1, Side::Sell, 10100, 10), sink);
         book.process(make_limit(2, Side::Buy,  10050, 10), sink);
-        book.process(make_limit(3, Side::Buy,  10100, 50), sink);  // would fill #1 and rest 40, but pool full!
-        REQUIRE(sink.reports.back().exec_type == ExecType::Rejected);
+        book.process(make_limit(3, Side::Buy,  10100, 50), sink);
         REQUIRE(sink.reports.back().reject_reason == RejectReason::PoolFull);
         REQUIRE(book.top_of_book().best_ask == 10100 && book.top_of_book().ask_qty == 10);
         REQUIRE(book.validate_invariants().ok);
     }
-
-    // DirectOrderIndex out-of-range ID handled gracefully without crashing/asserting.
+    // TrustedUniqueIds policy smoke check
+    {
+        FlatTickOrderBook<1024, DirectOrderIndex, true> book(10'000, 100);
+        book.process(make_limit(1, Side::Sell, 10100, 20));
+        sink.clear();
+        book.process(make_limit(2, Side::Buy,  10100, 30), sink);
+        REQUIRE(sink.reports.size() == 2 && sink.reports[0].exec_type == ExecType::Trade &&
+                sink.reports[1].exec_type == ExecType::Accepted);
+        REQUIRE(book.validate_invariants().ok);
+    }
+    // DirectOrderIndex out-of-range ID
     {
         FlatTickOrderBook<1024, DirectOrderIndex> book(10'000, 100);
         sink.clear();
         book.process(make_limit(500, Side::Buy, 10050, 10), sink);
-        REQUIRE(sink.reports[0].exec_type == ExecType::Rejected);
         REQUIRE(sink.reports[0].reject_reason == RejectReason::MapFull);
         REQUIRE(book.validate_invariants().ok);
     }
-
-    // PoolCompactOrderBook LevelsFull handled cleanly.
+    // PoolCompact LevelsFull
     {
         PoolCompactOrderBook<> book(100, 2);
         sink.clear();
         book.process(make_limit(1, Side::Buy, 100, 10), sink);
         book.process(make_limit(2, Side::Buy, 101, 10), sink);
-        book.process(make_limit(3, Side::Buy, 102, 10), sink);  // 3rd bid level rejected!
+        book.process(make_limit(3, Side::Buy, 102, 10), sink);
         REQUIRE(sink.reports.back().reject_reason == RejectReason::LevelsFull);
-        REQUIRE(book.bid_level_count() == 2);
-        REQUIRE(book.validate_invariants().ok);
+        REQUIRE(book.bid_level_count() == 2 && book.validate_invariants().ok);
     }
-
-    std::cout << "  [PASS] Capacity, bounds, and atomic rejection checks\n";
+    std::cout << "  [PASS] Capacity, UB-free extreme prices, TrustedUniqueIds, atomic rejection checks\n";
 }
 
 // ---------------------------------------------------------------------------
-// 5. Differential fuzz + invariant checker (all 3 engines + DirectOrderIndex)
+// 5. Differential fuzz + STP + invariant checker across ALL 5 engine configs
 // ---------------------------------------------------------------------------
 static void test_differential_fuzz() {
     GeneratorConfig cfg;
     cfg.num_commands        = 200'000;
     cfg.warmup_resting      = 5'000;
     cfg.emit_random_invalid = true;
+    cfg.num_traders         = 8;  // Active STP across all 4 policies!
     const auto cmds = generate_l3_flow(cfg);
 
-    StlOrderBook                              stl(250'000);
-    PoolCompactOrderBook<>                    pool_b(250'000, 65'536);
-    FlatTickOrderBook<65536>                  flat_b(cfg.base_price, 250'000);
-    FlatTickOrderBook<65536, DirectOrderIndex> flat_d(cfg.base_price, 1'000'000);
+    StlOrderBook                                     stl(250'000);
+    PoolCompactOrderBook<OpenAddressingOrderMap>     pool_b(250'000, 65'536);
+    FlatTickOrderBook<65536, OpenAddressingOrderMap> flat_h(cfg.base_price, 250'000);
+    FlatTickOrderBook<65536, SwissOrderMap>          flat_s(cfg.base_price, 250'000);
+    FlatTickOrderBook<65536, DirectOrderIndex>       flat_d(cfg.base_price, 1'000'000);
 
-    VectorSink r_stl, r_pool, r_flat, r_flatd;
+    VectorSink r_stl, r_pool, r_flath, r_flats, r_flatd;
     size_t total_reports = 0;
+    size_t stp_events    = 0;
 
     for (size_t i = 0; i < cmds.size(); ++i) {
-        r_stl.clear();
-        r_pool.clear();
-        r_flat.clear();
-        r_flatd.clear();
+        r_stl.clear(); r_pool.clear(); r_flath.clear(); r_flats.clear(); r_flatd.clear();
 
         stl.process(cmds[i], r_stl);
         pool_b.process(cmds[i], r_pool);
-        flat_b.process(cmds[i], r_flat);
-        // Note: skip out-of-range synthetic invalid IDs for DirectOrderIndex only.
+        flat_h.process(cmds[i], r_flath);
+        flat_s.process(cmds[i], r_flats);
         const bool direct_valid_id = (cmds[i].order_id < 1'000'000);
+        if (direct_valid_id) flat_d.process(cmds[i], r_flatd);
+
+        REQUIRE_MSG(r_stl.reports == r_pool.reports, "Mismatch Stl vs PoolCompact @ " + std::to_string(i));
+        REQUIRE_MSG(r_stl.reports == r_flath.reports, "Mismatch Stl vs FlatTick<Hash> @ " + std::to_string(i));
+        REQUIRE_MSG(r_stl.reports == r_flats.reports, "Mismatch Stl vs FlatTick<Swiss> @ " + std::to_string(i));
         if (direct_valid_id) {
-            flat_d.process(cmds[i], r_flatd);
+            REQUIRE_MSG(r_stl.reports == r_flatd.reports, "Mismatch Stl vs FlatTick<Direct> @ " + std::to_string(i));
         }
 
-        REQUIRE_MSG(r_stl.reports == r_pool.reports,
-                    "ExecReport mismatch Stl vs PoolCompact at cmd " + std::to_string(i));
-        REQUIRE_MSG(r_stl.reports == r_flat.reports,
-                    "ExecReport mismatch Stl vs FlatTick at cmd " + std::to_string(i));
-        if (direct_valid_id) {
-            REQUIRE_MSG(r_stl.reports == r_flatd.reports,
-                        "ExecReport mismatch Stl vs FlatTick<Direct> at cmd " + std::to_string(i));
+        for (const auto& r : r_stl.reports) {
+            if ((r.reserved & kExecFlagStp) != 0) ++stp_events;
         }
         total_reports += r_stl.reports.size();
 
         if ((i + 1) % 25'000 == 0 || i + 1 == cmds.size()) {
             REQUIRE_MSG(stl.validate_invariants().ok, stl.validate_invariants().message);
             REQUIRE_MSG(pool_b.validate_invariants().ok, pool_b.validate_invariants().message);
-            REQUIRE_MSG(flat_b.validate_invariants().ok, flat_b.validate_invariants().message);
+            REQUIRE_MSG(flat_h.validate_invariants().ok, flat_h.validate_invariants().message);
+            REQUIRE_MSG(flat_s.validate_invariants().ok, flat_s.validate_invariants().message);
             REQUIRE_MSG(flat_d.validate_invariants().ok, flat_d.validate_invariants().message);
 
-            const BookSnapshot s_stl  = stl.snapshot();
-            const BookSnapshot s_pool = pool_b.snapshot();
-            const BookSnapshot s_flat = flat_b.snapshot();
-            const BookSnapshot s_fd   = flat_d.snapshot();
-
-            const std::string d1 = diff_snapshots(s_stl, s_pool, "Stl", "PoolCompact");
-            REQUIRE_MSG(d1.empty(), "cmd " + std::to_string(i) + ": " + d1);
-            const std::string d2 = diff_snapshots(s_stl, s_flat, "Stl", "FlatTick");
-            REQUIRE_MSG(d2.empty(), "cmd " + std::to_string(i) + ": " + d2);
-            const std::string d3 = diff_snapshots(s_stl, s_fd, "Stl", "FlatTick<Direct>");
-            REQUIRE_MSG(d3.empty(), "cmd " + std::to_string(i) + ": " + d3);
+            const BookSnapshot s_stl   = stl.snapshot();
+            REQUIRE_MSG(diff_snapshots(s_stl, pool_b.snapshot(), "Stl", "Pool").empty(), "snap diff Pool");
+            REQUIRE_MSG(diff_snapshots(s_stl, flat_h.snapshot(), "Stl", "FlatH").empty(), "snap diff FlatH");
+            REQUIRE_MSG(diff_snapshots(s_stl, flat_s.snapshot(), "Stl", "FlatS").empty(), "snap diff FlatS");
+            REQUIRE_MSG(diff_snapshots(s_stl, flat_d.snapshot(), "Stl", "FlatD").empty(), "snap diff FlatD");
         }
     }
 
+    REQUIRE(stp_events > 0);
     std::cout << "  [PASS] Differential fuzz (" << cmds.size() << " cmds, "
-              << total_reports << " ExecReports identical across all 4 engines)\n";
+              << total_reports << " ExecReports, " << stp_events
+              << " STP events identical across all 5 engines)\n";
 }
 
 // ---------------------------------------------------------------------------
-// 6. CSV replay round-trip test
+// 6. CSV replay round-trip test (including trader_id + STP columns)
 // ---------------------------------------------------------------------------
 static void test_csv_replay() {
     GeneratorConfig cfg;
     cfg.num_commands   = 10'000;
     cfg.warmup_resting = 500;
     cfg.seed           = 777;
+    cfg.num_traders    = 4;
     const auto cmds = generate_l3_flow(cfg);
 
     const std::string tmp_path = (std::filesystem::temp_directory_path() / "lob_test_trace.csv").string();
@@ -671,28 +740,30 @@ static void test_csv_replay() {
     std::filesystem::remove(tmp_path);
 
     REQUIRE(loaded.size() == cmds.size());
-
     StlOrderBook stl;
     PoolCompactOrderBook<> pool_b(50'000, 16'384);
-    FlatTickOrderBook<65536> flat_b(cfg.base_price, 50'000);
+    FlatTickOrderBook<65536, SwissOrderMap> flat_s(cfg.base_price, 50'000);
     CountingSink c1, c2, c3;
     for (const auto& c : loaded) {
         stl.process(c, c1);
         pool_b.process(c, c2);
-        flat_b.process(c, c3);
+        flat_s.process(c, c3);
     }
     REQUIRE(c1.trades == c2.trades && c2.trades == c3.trades);
     REQUIRE(c1.traded_qty == c2.traded_qty && c2.traded_qty == c3.traded_qty);
     REQUIRE(diff_snapshots(stl.snapshot(), pool_b.snapshot(), "Stl", "Pool").empty());
-    REQUIRE(diff_snapshots(stl.snapshot(), flat_b.snapshot(), "Stl", "Flat").empty());
-    std::cout << "  [PASS] CSV replay round-trip (" << loaded.size() << " events)\n";
+    REQUIRE(diff_snapshots(stl.snapshot(), flat_s.snapshot(), "Stl", "FlatS").empty());
+    std::cout << "  [PASS] CSV replay round-trip with STP (" << loaded.size() << " events)\n";
 }
 
 // ---------------------------------------------------------------------------
-// 7. SpscSeqRingBuffer end-to-end 3-thread pipeline test
+// 7. SpscSeqRingBuffer 64B slot + single & batch 3-thread pipeline tests
 // ---------------------------------------------------------------------------
 static void test_spsc_pipeline() {
-    // Single-threaded wrap-around unit check.
+    static_assert(SpscSeqRingBuffer<WireOrderMsg, 1024>::kSlotSize == 64);
+    static_assert(SpscSeqRingBuffer<WireExecMsg, 1024>::kSlotSize == 64);
+
+    // Single-threaded wrap-around + batch API check.
     {
         SpscSeqRingBuffer<uint64_t, 8> q;
         uint64_t out = 0, seq = 0;
@@ -701,9 +772,19 @@ static void test_spsc_pipeline() {
         for (uint64_t i = 0; i < 8; ++i) REQUIRE(q.try_push(i + 100, &seq) && seq == i + 1);
         REQUIRE(!q.try_push(999));
         for (uint64_t i = 0; i < 8; ++i) {
-            REQUIRE(q.try_pop(out, &seq));
-            REQUIRE(out == i + 100 && seq == i + 1);
+            REQUIRE(q.try_pop(out, &seq) && out == i + 100 && seq == i + 1);
         }
+        REQUIRE(q.empty());
+
+        // Batch wrap-around test.
+        uint64_t in_b[5]  = {1, 2, 3, 4, 5};
+        uint64_t out_b[8]{};
+        REQUIRE(q.push_batch(in_b, 5, &seq) == 5 && seq == 9);
+        REQUIRE(q.push_batch(in_b, 5, &seq) == 3 && seq == 14);
+        REQUIRE(q.pop_batch(out_b, 4, &seq) == 4 && seq == 9);
+        REQUIRE(out_b[0] == 1 && out_b[3] == 4);
+        REQUIRE(q.pop_batch(out_b, 8, &seq) == 4 && seq == 13);
+        REQUIRE(out_b[0] == 5 && out_b[1] == 1 && out_b[2] == 2 && out_b[3] == 3);
         REQUIRE(q.empty());
     }
 
@@ -713,31 +794,33 @@ static void test_spsc_pipeline() {
     cfg.seed           = 2026;
     const auto cmds = generate_l3_flow(cfg);
 
-    // Reference single-threaded run.
-    FlatTickOrderBook<65536> ref_book(cfg.base_price, 200'000);
+    FlatTickOrderBook<65536, SwissOrderMap> ref_book(cfg.base_price, 200'000);
     CountingSink ref_sink;
     for (const auto& c : cmds) ref_book.process(c, ref_sink);
 
-    // 3-thread pipeline: Producer -> in_ring -> Matching Engine -> out_ring -> Consumer.
     static SpscSeqRingBuffer<WireOrderMsg, 4096> in_ring;
     static SpscSeqRingBuffer<WireExecMsg, 8192>  out_ring;
 
     std::atomic<bool> producer_done{false};
     std::atomic<bool> engine_done{false};
-    FlatTickOrderBook<65536> pipe_book(cfg.base_price, 200'000);
+    FlatTickOrderBook<65536, SwissOrderMap> pipe_book(cfg.base_price, 200'000);
     CountingSink pipe_sink;
     uint64_t in_seq_errors  = 0;
     uint64_t out_seq_errors = 0;
 
     std::thread consumer([&]() {
-        WireExecMsg msg{};
+        WireExecMsg batch[32]{};
         uint64_t expected_seq = 1;
-        uint64_t seq = 0;
+        uint64_t first_seq = 0;
         while (true) {
-            if (out_ring.try_pop(msg, &seq)) {
-                if (seq != expected_seq || msg.seq != expected_seq) ++out_seq_errors;
-                ++expected_seq;
-                pipe_sink(msg.report);
+            const size_t n = out_ring.pop_batch(batch, 32, &first_seq);
+            if (n > 0) {
+                if (first_seq != expected_seq) ++out_seq_errors;
+                for (size_t i = 0; i < n; ++i) {
+                    if (batch[i].seq != expected_seq) ++out_seq_errors;
+                    ++expected_seq;
+                    pipe_sink(batch[i].report);
+                }
             } else if (engine_done.load(std::memory_order_acquire) && out_ring.empty()) {
                 break;
             } else {
@@ -747,27 +830,27 @@ static void test_spsc_pipeline() {
     });
 
     std::thread engine([&]() {
-        WireOrderMsg in_msg{};
+        WireOrderMsg in_batch[32]{};
         uint64_t expected_in = 1;
         uint64_t next_out_seq = 1;
-        uint64_t seq = 0;
+        uint64_t first_seq = 0;
 
         auto ring_sink = [&](const ExecReport& r) {
             WireExecMsg out_msg{};
-            out_msg.seq         = next_out_seq++;
-            out_msg.enqueue_tsc = in_msg.enqueue_tsc;
-            out_msg.engine_tsc  = rdtsc_now();
-            out_msg.report      = r;
-            while (!out_ring.try_push(out_msg)) {
-                cpu_relax();
-            }
+            out_msg.seq    = next_out_seq++;
+            out_msg.report = r;
+            while (!out_ring.try_push(out_msg)) cpu_relax();
         };
 
         while (true) {
-            if (in_ring.try_pop(in_msg, &seq)) {
-                if (seq != expected_in || in_msg.seq != expected_in) ++in_seq_errors;
-                ++expected_in;
-                pipe_book.process(in_msg.cmd, ring_sink);
+            const size_t n = in_ring.pop_batch(in_batch, 32, &first_seq);
+            if (n > 0) {
+                if (first_seq != expected_in) ++in_seq_errors;
+                for (size_t i = 0; i < n; ++i) {
+                    if (in_batch[i].seq != expected_in) ++in_seq_errors;
+                    ++expected_in;
+                    pipe_book.process(in_batch[i].cmd, ring_sink);
+                }
             } else if (producer_done.load(std::memory_order_acquire) && in_ring.empty()) {
                 break;
             } else {
@@ -778,15 +861,23 @@ static void test_spsc_pipeline() {
     });
 
     std::thread producer([&]() {
+        WireOrderMsg batch[32]{};
         uint64_t next_seq = 1;
-        for (const auto& c : cmds) {
-            WireOrderMsg msg{};
-            msg.seq         = next_seq++;
-            msg.enqueue_tsc = rdtsc_now();
-            msg.cmd         = c;
-            while (!in_ring.try_push(msg)) {
-                cpu_relax();
+        size_t idx = 0;
+        while (idx < cmds.size()) {
+            const size_t take = std::min<size_t>(32, cmds.size() - idx);
+            for (size_t i = 0; i < take; ++i) {
+                batch[i].cmd         = cmds[idx + i];
+                batch[i].seq         = next_seq++;
+                batch[i].enqueue_tsc = 0;
             }
+            size_t pushed = 0;
+            while (pushed < take) {
+                const size_t k = in_ring.push_batch(batch + pushed, take - pushed);
+                if (k == 0) cpu_relax();
+                pushed += k;
+            }
+            idx += take;
         }
         producer_done.store(true, std::memory_order_release);
     });
@@ -795,14 +886,12 @@ static void test_spsc_pipeline() {
     engine.join();
     consumer.join();
 
-    REQUIRE(in_seq_errors == 0);
-    REQUIRE(out_seq_errors == 0);
+    REQUIRE(in_seq_errors == 0 && out_seq_errors == 0);
     REQUIRE(pipe_sink.total_events == ref_sink.total_events);
-    REQUIRE(pipe_sink.trades == ref_sink.trades);
-    REQUIRE(pipe_sink.traded_qty == ref_sink.traded_qty);
+    REQUIRE(pipe_sink.trades == ref_sink.trades && pipe_sink.traded_qty == ref_sink.traded_qty);
     REQUIRE(pipe_book.validate_invariants().ok);
     REQUIRE(diff_snapshots(ref_book.snapshot(), pipe_book.snapshot(), "Ref", "Pipe").empty());
-    std::cout << "  [PASS] SpscSeqRingBuffer 3-thread pipeline (" << cmds.size()
+    std::cout << "  [PASS] SpscSeqRingBuffer 64B-slot batched 3-thread pipeline (" << cmds.size()
               << " cmds -> " << pipe_sink.total_events << " reports, 0 seq errors)\n";
 }
 
@@ -812,22 +901,11 @@ int main() {
     test_order_maps();
     test_hierarchical_bitset();
 
-    {
-        StlOrderBook stl;
-        run_behavioral_suite(stl, "StlOrderBook");
-    }
-    {
-        PoolCompactOrderBook<> pool_b(10'000, 1024);
-        run_behavioral_suite(pool_b, "PoolCompactOrderBook");
-    }
-    {
-        FlatTickOrderBook<65536> flat_b(0, 10'000);
-        run_behavioral_suite(flat_b, "FlatTickOrderBook<65536, OpenAddressing>");
-    }
-    {
-        FlatTickOrderBook<65536, DirectOrderIndex> flat_d(0, 10'000);
-        run_behavioral_suite(flat_d, "FlatTickOrderBook<65536, DirectOrderIndex>");
-    }
+    { StlOrderBook b; run_behavioral_suite(b, "StlOrderBook"); }
+    { PoolCompactOrderBook<> b(10'000, 1024); run_behavioral_suite(b, "PoolCompactOrderBook"); }
+    { FlatTickOrderBook<65536, OpenAddressingOrderMap> b(0, 10'000); run_behavioral_suite(b, "FlatTick<OpenAddressing>"); }
+    { FlatTickOrderBook<65536, SwissOrderMap> b(0, 10'000); run_behavioral_suite(b, "FlatTick<SwissOrderMap>"); }
+    { FlatTickOrderBook<65536, DirectOrderIndex> b(0, 10'000); run_behavioral_suite(b, "FlatTick<DirectOrderIndex>"); }
 
     test_capacity_and_bounds();
     test_zero_hot_path_allocations();

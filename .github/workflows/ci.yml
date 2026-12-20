@@ -1,0 +1,44 @@
+name: CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        compiler: [ g++, clang++ ]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure & build (Release)
+        env:
+          CXX: ${{ matrix.compiler }}
+        run: |
+          cmake -B build -DCMAKE_BUILD_TYPE=Release
+          cmake --build build -j
+      - name: Run unit, zero-alloc, STP & differential tests
+        run: ctest --test-dir build --output-on-failure
+      - name: Replay CLI smoke test
+        run: |
+          ./build/lob_replay --generate /tmp/trace.csv --ops 50000 --resting 2000 --seed 42
+          ./build/lob_replay --replay /tmp/trace.csv --check-every 10000
+
+  sanitizers:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: ASan + UBSan
+        run: |
+          g++ -std=c++20 -O2 -g -fsanitize=address,undefined -fno-omit-frame-pointer \
+              -Wall -Wextra -Wpedantic -Iinclude tests/test_lob.cpp -pthread -o build_asan
+          ./build_asan
+      - name: ThreadSanitizer (SpscSeqRingBuffer 3-thread pipeline)
+        run: |
+          g++ -std=c++20 -O2 -g -fsanitize=thread -fno-omit-frame-pointer \
+              -Wall -Wextra -Wpedantic -Iinclude tests/test_lob.cpp -pthread -o build_tsan
+          ./build_tsan

@@ -250,14 +250,17 @@ public:
 
 private:
     // Compact 32-byte hot node: exactly 2 nodes per 64-byte cache line.
+    // trader_id + StpPolicy fit into the former padding bytes (ZERO growth!).
     struct alignas(32) OrderNode {
-        OrderId  id;         // 8B
-        Quantity qty;        // 4B
-        uint32_t prev;       // 4B
-        uint32_t next;       // 4B
-        uint32_t level_idx;  // 4B (index into level_pool_)
-        Side     side;       // 1B
-        uint8_t  pad[7];     // 7B
+        OrderId   id;         // 8B
+        Quantity  qty;        // 4B
+        uint32_t  prev;       // 4B
+        uint32_t  next;       // 4B
+        uint32_t  level_idx;  // 4B (index into level_pool_)
+        uint32_t  trader_id;  // 4B (0 = STP disabled)
+        Side      side;       // 1B
+        StpPolicy stp;        // 1B
+        uint8_t   pad[2];     // 2B
     };
     static_assert(sizeof(OrderNode) == 32);
     static_assert(std::is_trivially_destructible_v<OrderNode>);
@@ -396,7 +399,9 @@ private:
 
     [[nodiscard]] bool can_fill_completely(const std::vector<LevelEntry>& opp,
                                            Side side, OrderType otype,
-                                           Price price, Quantity needed) const noexcept {
+                                           Price price, Quantity needed,
+                                           uint32_t trader_id, StpPolicy stp) const noexcept {
+        const bool check_stp = (trader_id != 0 && stp != StpPolicy::None);
         TotalQty avail = 0;
         for (size_t i = opp.size(); i > 0; --i) {
             const LevelEntry& e = opp[i - 1];
@@ -406,8 +411,21 @@ private:
                                        : (e.price >= price);
                 if (!crosses) break;
             }
-            avail += level_pool_[e.level_idx].total_qty;
-            if (avail >= needed) return true;
+            const PriceLevel& lvl = level_pool_[e.level_idx];
+            if (!check_stp) [[likely]] {
+                avail += lvl.total_qty;
+                if (avail >= needed) return true;
+            } else {
+                for (uint32_t cur = lvl.head; cur != kNullIdx; cur = order_pool_[cur].next) {
+                    const OrderNode& maker = order_pool_[cur];
+                    if (maker.trader_id == trader_id) {
+                        if (stp == StpPolicy::CancelResting) continue;
+                        return false;
+                    }
+                    avail += maker.qty;
+                    if (avail >= needed) return true;
+                }
+            }
         }
         return false;
     }
@@ -416,7 +434,10 @@ private:
     Quantity match_against(std::vector<LevelEntry>& opp, TotalQty& opp_total_qty,
                            OrderId aggressor_id, Side aggressor_side,
                            OrderType otype, Price limit_price,
-                           Quantity qty, Sink& sink) noexcept {
+                           Quantity qty, uint32_t trader_id, StpPolicy stp,
+                           Sink& sink) noexcept {
+        const bool check_stp = (trader_id != 0 && stp != StpPolicy::None);
+        const Side maker_side = opposite_side(aggressor_side);
         Quantity remaining = qty;
         while (remaining > 0 && !opp.empty()) {
             const LevelEntry best = opp.back();
@@ -429,36 +450,73 @@ private:
             }
 
             PriceLevel& lvl = level_pool_[best.level_idx];
-            uint32_t cur = lvl.head;
+            uint32_t cur       = lvl.head;
+            uint32_t lvl_count = lvl.order_count;
+            TotalQty lvl_qty   = lvl.total_qty;
+
             while (remaining > 0 && cur != kNullIdx) {
                 OrderNode& maker = order_pool_[cur];
                 const uint32_t next_idx = maker.next;
-                const Quantity fill_qty = std::min(remaining, maker.qty);
 
+                if (check_stp && maker.trader_id == trader_id) [[unlikely]] {
+                    if (stp == StpPolicy::CancelResting) {
+                        const Quantity mq = maker.qty;
+                        sink(ExecReport{maker.id, aggressor_id, lvl_price, mq,
+                                        ExecType::Cancelled, maker_side,
+                                        RejectReason::None, kExecFlagStp});
+                        order_map_.erase(maker.id);
+                        order_pool_.deallocate(cur);
+                        --lvl_count;
+                        lvl_qty       -= mq;
+                        opp_total_qty -= mq;
+                        cur = next_idx;
+                        continue;
+                    }
+                    if (stp == StpPolicy::CancelBoth) {
+                        const Quantity mq = maker.qty;
+                        sink(ExecReport{maker.id, aggressor_id, lvl_price, mq,
+                                        ExecType::Cancelled, maker_side,
+                                        RejectReason::None, kExecFlagStp});
+                        order_map_.erase(maker.id);
+                        order_pool_.deallocate(cur);
+                        --lvl_count;
+                        lvl_qty       -= mq;
+                        opp_total_qty -= mq;
+                        cur = next_idx;
+                    }
+                    const Price exp_price = (otype == OrderType::Limit) ? limit_price : 0;
+                    sink(ExecReport{aggressor_id, 0, exp_price, remaining,
+                                    ExecType::Expired, aggressor_side,
+                                    RejectReason::None, kExecFlagStp});
+                    remaining = 0;
+                    break;
+                }
+
+                const Quantity fill_qty = std::min(remaining, maker.qty);
                 sink(ExecReport{aggressor_id, maker.id, lvl_price, fill_qty,
                                 ExecType::Trade, aggressor_side,
                                 RejectReason::None, 0});
 
                 remaining     -= fill_qty;
                 maker.qty     -= fill_qty;
-                lvl.total_qty -= fill_qty;
+                lvl_qty       -= fill_qty;
                 opp_total_qty -= fill_qty;
 
                 if (maker.qty == 0) {
                     order_map_.erase(maker.id);
                     order_pool_.deallocate(cur);
-                    --lvl.order_count;
+                    --lvl_count;
                     cur = next_idx;
-                    lvl.head = cur;
-                    if (cur != kNullIdx) {
-                        order_pool_[cur].prev = kNullIdx;
-                    } else {
-                        lvl.tail = kNullIdx;
-                    }
                 }
             }
 
-            if (lvl.order_count == 0) {
+            lvl.head        = cur;
+            lvl.order_count = lvl_count;
+            lvl.total_qty   = lvl_qty;
+            if (cur != kNullIdx) {
+                order_pool_[cur].prev = kNullIdx;
+            } else {
+                lvl.tail = kNullIdx;
                 opp.pop_back();
                 level_pool_.deallocate(best.level_idx);
             }
@@ -470,7 +528,8 @@ private:
     [[nodiscard]] RejectReason rest_new_order(std::vector<LevelEntry>& own,
                                               TotalQty& own_total_qty,
                                               OrderId id, Side side,
-                                              Price price, Quantity qty) noexcept {
+                                              Price price, Quantity qty,
+                                              uint32_t trader_id, StpPolicy stp) noexcept {
         const uint32_t lvl_idx = find_or_create_level<Ascending>(own, price);
         if (lvl_idx == kNullIdx) [[unlikely]] {
             return RejectReason::LevelsFull;
@@ -487,7 +546,9 @@ private:
         node.id        = id;
         node.qty       = qty;
         node.level_idx = lvl_idx;
+        node.trader_id = trader_id;
         node.side      = side;
+        node.stp       = stp;
         link_tail(level_pool_[lvl_idx], node_idx, node);
         own_total_qty += qty;
         return RejectReason::None;
@@ -559,7 +620,9 @@ private:
                 node.id        = cmd.order_id;
                 node.qty       = cmd.qty;
                 node.level_idx = lvl_idx;
+                node.trader_id = cmd.trader_id;
                 node.side      = cmd.side;
+                node.stp       = cmd.stp;
                 link_tail(level_pool_[lvl_idx], node_idx, node);
                 if (cmd.side == Side::Buy) {
                     bid_total_qty_ += cmd.qty;
@@ -614,8 +677,10 @@ private:
 
         if (cmd.tif == TimeInForce::FOK) {
             const bool fillable = (cmd.side == Side::Buy)
-                ? can_fill_completely(asks_, cmd.side, cmd.order_type, cmd.price, cmd.qty)
-                : can_fill_completely(bids_, cmd.side, cmd.order_type, cmd.price, cmd.qty);
+                ? can_fill_completely(asks_, cmd.side, cmd.order_type, cmd.price,
+                                      cmd.qty, cmd.trader_id, cmd.stp)
+                : can_fill_completely(bids_, cmd.side, cmd.order_type, cmd.price,
+                                      cmd.qty, cmd.trader_id, cmd.stp);
             if (!fillable) {
                 sink(ExecReport{cmd.order_id, 0, cmd.price, cmd.qty,
                                 ExecType::Expired, cmd.side,
@@ -626,17 +691,21 @@ private:
 
         const Quantity remaining = (cmd.side == Side::Buy)
             ? match_against(asks_, ask_total_qty_, cmd.order_id, cmd.side,
-                            cmd.order_type, cmd.price, cmd.qty, sink)
+                            cmd.order_type, cmd.price, cmd.qty,
+                            cmd.trader_id, cmd.stp, sink)
             : match_against(bids_, bid_total_qty_, cmd.order_id, cmd.side,
-                            cmd.order_type, cmd.price, cmd.qty, sink);
+                            cmd.order_type, cmd.price, cmd.qty,
+                            cmd.trader_id, cmd.stp, sink);
 
         if (remaining > 0) {
             if (is_gtc_limit) {
                 const RejectReason rr = (cmd.side == Side::Buy)
                     ? rest_new_order<true>(bids_, bid_total_qty_, cmd.order_id,
-                                           cmd.side, cmd.price, remaining)
+                                           cmd.side, cmd.price, remaining,
+                                           cmd.trader_id, cmd.stp)
                     : rest_new_order<false>(asks_, ask_total_qty_, cmd.order_id,
-                                            cmd.side, cmd.price, remaining);
+                                            cmd.side, cmd.price, remaining,
+                                            cmd.trader_id, cmd.stp);
                 if (rr == RejectReason::None) [[likely]] {
                     sink(ExecReport{cmd.order_id, 0, cmd.price, remaining,
                                     ExecType::Accepted, cmd.side,
@@ -791,9 +860,11 @@ private:
 
         const Quantity remaining = (side == Side::Buy)
             ? match_against(asks_, ask_total_qty_, cmd.order_id, side,
-                            OrderType::Limit, cmd.price, cmd.qty, sink)
+                            OrderType::Limit, cmd.price, cmd.qty,
+                            node.trader_id, node.stp, sink)
             : match_against(bids_, bid_total_qty_, cmd.order_id, side,
-                            OrderType::Limit, cmd.price, cmd.qty, sink);
+                            OrderType::Limit, cmd.price, cmd.qty,
+                            node.trader_id, node.stp, sink);
 
         if (remaining == 0) {
             order_map_.erase(cmd.order_id);

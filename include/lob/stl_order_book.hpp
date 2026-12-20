@@ -185,10 +185,12 @@ public:
 
 private:
     struct Order {
-        OrderId  id;
-        Price    price;
-        Quantity qty;
-        Side     side;
+        OrderId   id;
+        Price     price;
+        Quantity  qty;
+        Side      side;
+        uint32_t  trader_id;
+        StpPolicy stp;
     };
 
     struct PriceLevel {
@@ -209,7 +211,9 @@ private:
     template <typename OppMap, typename Sink>
     static bool can_fill_completely(const OppMap& opp, Side side,
                                     OrderType otype, Price price,
-                                    Quantity needed) noexcept {
+                                    Quantity needed,
+                                    uint32_t trader_id, StpPolicy stp) noexcept {
+        const bool check_stp = (trader_id != 0 && stp != StpPolicy::None);
         TotalQty avail = 0;
         for (const auto& [lvl_price, lvl] : opp) {
             if (otype == OrderType::Limit) {
@@ -218,8 +222,19 @@ private:
                                        : (lvl_price >= price);
                 if (!crosses) break;
             }
-            avail += lvl.total_qty;
-            if (avail >= needed) return true;
+            if (!check_stp) {
+                avail += lvl.total_qty;
+                if (avail >= needed) return true;
+            } else {
+                for (const auto& maker : lvl.orders) {
+                    if (maker.trader_id == trader_id) {
+                        if (stp == StpPolicy::CancelResting) continue;
+                        return false;
+                    }
+                    avail += maker.qty;
+                    if (avail >= needed) return true;
+                }
+            }
         }
         return false;
     }
@@ -228,7 +243,10 @@ private:
     Quantity match_against(OppMap& opp, TotalQty& opp_total_qty,
                            OrderId aggressor_id, Side aggressor_side,
                            OrderType otype, Price limit_price,
-                           Quantity qty, Sink& sink) {
+                           Quantity qty, uint32_t trader_id, StpPolicy stp,
+                           Sink& sink) {
+        const bool check_stp = (trader_id != 0 && stp != StpPolicy::None);
+        const Side maker_side = opposite_side(aggressor_side);
         Quantity remaining = qty;
         while (remaining > 0 && !opp.empty()) {
             auto lvl_it = opp.begin();
@@ -243,6 +261,36 @@ private:
             PriceLevel& lvl = lvl_it->second;
             while (remaining > 0 && !lvl.orders.empty()) {
                 Order& maker = lvl.orders.front();
+                if (check_stp && maker.trader_id == trader_id) {
+                    if (stp == StpPolicy::CancelResting) {
+                        const Quantity mq = maker.qty;
+                        sink(ExecReport{maker.id, aggressor_id, lvl_price, mq,
+                                        ExecType::Cancelled, maker_side,
+                                        RejectReason::None, kExecFlagStp});
+                        lvl.total_qty -= mq;
+                        opp_total_qty -= mq;
+                        index_.erase(maker.id);
+                        lvl.orders.pop_front();
+                        continue;
+                    }
+                    if (stp == StpPolicy::CancelBoth) {
+                        const Quantity mq = maker.qty;
+                        sink(ExecReport{maker.id, aggressor_id, lvl_price, mq,
+                                        ExecType::Cancelled, maker_side,
+                                        RejectReason::None, kExecFlagStp});
+                        lvl.total_qty -= mq;
+                        opp_total_qty -= mq;
+                        index_.erase(maker.id);
+                        lvl.orders.pop_front();
+                    }
+                    const Price exp_price = (otype == OrderType::Limit) ? limit_price : 0;
+                    sink(ExecReport{aggressor_id, 0, exp_price, remaining,
+                                    ExecType::Expired, aggressor_side,
+                                    RejectReason::None, kExecFlagStp});
+                    remaining = 0;
+                    break;
+                }
+
                 const Quantity fill_qty = std::min(remaining, maker.qty);
                 sink(ExecReport{aggressor_id, maker.id, lvl_price, fill_qty,
                                 ExecType::Trade, aggressor_side,
@@ -267,9 +315,10 @@ private:
 
     template <typename OwnMap>
     void rest_order(OwnMap& own, TotalQty& own_total_qty,
-                    OrderId id, Side side, Price price, Quantity qty) {
+                    OrderId id, Side side, Price price, Quantity qty,
+                    uint32_t trader_id, StpPolicy stp) {
         PriceLevel& lvl = own[price];
-        lvl.orders.push_back(Order{id, price, qty, side});
+        lvl.orders.push_back(Order{id, price, qty, side, trader_id, stp});
         auto it = std::prev(lvl.orders.end());
         lvl.total_qty += qty;
         own_total_qty += qty;
@@ -300,8 +349,10 @@ private:
         // FOK pre-check: zero state mutation if insufficient liquidity.
         if (cmd.tif == TimeInForce::FOK) {
             const bool fillable = (cmd.side == Side::Buy)
-                ? can_fill_completely<AskMap, Sink>(asks_, cmd.side, cmd.order_type, cmd.price, cmd.qty)
-                : can_fill_completely<BidMap, Sink>(bids_, cmd.side, cmd.order_type, cmd.price, cmd.qty);
+                ? can_fill_completely<AskMap, Sink>(asks_, cmd.side, cmd.order_type, cmd.price,
+                                                    cmd.qty, cmd.trader_id, cmd.stp)
+                : can_fill_completely<BidMap, Sink>(bids_, cmd.side, cmd.order_type, cmd.price,
+                                                    cmd.qty, cmd.trader_id, cmd.stp);
             if (!fillable) {
                 sink(ExecReport{cmd.order_id, 0, cmd.price, cmd.qty,
                                 ExecType::Expired, cmd.side,
@@ -312,16 +363,20 @@ private:
 
         const Quantity remaining = (cmd.side == Side::Buy)
             ? match_against(asks_, ask_total_qty_, cmd.order_id, cmd.side,
-                            cmd.order_type, cmd.price, cmd.qty, sink)
+                            cmd.order_type, cmd.price, cmd.qty,
+                            cmd.trader_id, cmd.stp, sink)
             : match_against(bids_, bid_total_qty_, cmd.order_id, cmd.side,
-                            cmd.order_type, cmd.price, cmd.qty, sink);
+                            cmd.order_type, cmd.price, cmd.qty,
+                            cmd.trader_id, cmd.stp, sink);
 
         if (remaining > 0) {
             if (cmd.order_type == OrderType::Limit && cmd.tif == TimeInForce::GTC) {
                 if (cmd.side == Side::Buy) {
-                    rest_order(bids_, bid_total_qty_, cmd.order_id, cmd.side, cmd.price, remaining);
+                    rest_order(bids_, bid_total_qty_, cmd.order_id, cmd.side, cmd.price,
+                               remaining, cmd.trader_id, cmd.stp);
                 } else {
-                    rest_order(asks_, ask_total_qty_, cmd.order_id, cmd.side, cmd.price, remaining);
+                    rest_order(asks_, ask_total_qty_, cmd.order_id, cmd.side, cmd.price,
+                               remaining, cmd.trader_id, cmd.stp);
                 }
                 sink(ExecReport{cmd.order_id, 0, cmd.price, remaining,
                                 ExecType::Accepted, cmd.side,
@@ -435,6 +490,8 @@ private:
         }
 
         // Price changed: always loses queue priority; remove, match if crossing, rest remainder.
+        const uint32_t  trader_id = loc.it->trader_id;
+        const StpPolicy stp       = loc.it->stp;
         if (side == Side::Buy) {
             remove_from_level(bids_, bid_total_qty_, old_price, loc.it);
         } else {
@@ -444,15 +501,17 @@ private:
 
         const Quantity remaining = (side == Side::Buy)
             ? match_against(asks_, ask_total_qty_, cmd.order_id, side,
-                            OrderType::Limit, cmd.price, cmd.qty, sink)
+                            OrderType::Limit, cmd.price, cmd.qty, trader_id, stp, sink)
             : match_against(bids_, bid_total_qty_, cmd.order_id, side,
-                            OrderType::Limit, cmd.price, cmd.qty, sink);
+                            OrderType::Limit, cmd.price, cmd.qty, trader_id, stp, sink);
 
         if (remaining > 0) {
             if (side == Side::Buy) {
-                rest_order(bids_, bid_total_qty_, cmd.order_id, side, cmd.price, remaining);
+                rest_order(bids_, bid_total_qty_, cmd.order_id, side, cmd.price,
+                           remaining, trader_id, stp);
             } else {
-                rest_order(asks_, ask_total_qty_, cmd.order_id, side, cmd.price, remaining);
+                rest_order(asks_, ask_total_qty_, cmd.order_id, side, cmd.price,
+                           remaining, trader_id, stp);
             }
             sink(ExecReport{cmd.order_id, 0, cmd.price, remaining,
                             ExecType::Modified, side,

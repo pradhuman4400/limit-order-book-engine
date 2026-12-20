@@ -46,18 +46,31 @@ enum class CmdType : uint8_t {
     Modify = 2
 };
 
-// Compact, trivially copyable inbound command (32 bytes = 2 per cache line).
-struct alignas(32) OrderCommand {
-    OrderId     order_id    = 0;                 // 8B
-    Price       price       = 0;                 // 8B (ignored for Market / Cancel)
-    Quantity    qty         = 0;                 // 4B (new qty for Modify; ignored for Cancel)
-    CmdType     cmd_type    = CmdType::Add;      // 1B
-    Side        side        = Side::Buy;         // 1B
-    OrderType   order_type  = OrderType::Limit;  // 1B
-    TimeInForce tif         = TimeInForce::GTC;  // 1B
-    uint64_t    timestamp   = 0;                 // 8B (event time or enqueue TSC)
+// Self-Trade Prevention (STP) policy evaluated when aggressor.trader_id != 0
+// matches maker.trader_id. trader_id == 0 disables STP (default).
+enum class StpPolicy : uint8_t {
+    None            = 0,
+    CancelResting   = 1,  // Cancel resting maker, keep matching aggressor
+    CancelAggressor = 2,  // Cancel remaining aggressor, leave maker untouched
+    CancelBoth      = 3   // Cancel resting maker AND remaining aggressor
 };
-static_assert(sizeof(OrderCommand) == 32, "OrderCommand should be 32 bytes");
+
+// Compact, trivially copyable inbound command (40 bytes; packs into 64B WireOrderMsg
+// with zero wasted padding while preserving full 64-bit timestamps and trader_id/STP).
+struct alignas(8) OrderCommand {
+    OrderId     order_id    = 0;                 // 8B (offset 0)
+    Price       price       = 0;                 // 8B (offset 8)
+    uint64_t    timestamp   = 0;                 // 8B (offset 16)
+    Quantity    qty         = 0;                 // 4B (offset 24)
+    uint32_t    trader_id   = 0;                 // 4B (offset 28; 0 = STP disabled)
+    CmdType     cmd_type    = CmdType::Add;      // 1B (offset 32)
+    Side        side        = Side::Buy;         // 1B (offset 33)
+    OrderType   order_type  = OrderType::Limit;  // 1B (offset 34)
+    TimeInForce tif         = TimeInForce::GTC;  // 1B (offset 35)
+    StpPolicy   stp         = StpPolicy::None;   // 1B (offset 36)
+    uint8_t     pad[3]{};                        // 3B (offset 37..39)
+};
+static_assert(sizeof(OrderCommand) == 40, "OrderCommand should be 40 bytes");
 static_assert(std::is_trivially_copyable_v<OrderCommand>);
 
 enum class ExecType : uint8_t {
@@ -110,6 +123,9 @@ enum class RejectReason : uint8_t {
     return "UNKNOWN";
 }
 
+// ExecReport flag bits stored in `reserved` (keeps ExecReport at exact 32 bytes).
+inline constexpr uint8_t kExecFlagStp = 0x01;
+
 // Compact, trivially copyable outbound execution report (32 bytes = 2 per cache line).
 struct alignas(32) ExecReport {
     OrderId      order_id       = 0;                   // 8B (aggressor / target order)
@@ -119,7 +135,7 @@ struct alignas(32) ExecReport {
     ExecType     exec_type      = ExecType::Accepted;  // 1B
     Side         side           = Side::Buy;           // 1B
     RejectReason reject_reason  = RejectReason::None;  // 1B
-    uint8_t      reserved       = 0;                   // 1B
+    uint8_t      reserved       = 0;                   // 1B (flags, e.g. kExecFlagStp)
 
     bool operator==(const ExecReport&) const noexcept = default;
 };
@@ -127,12 +143,12 @@ static_assert(sizeof(ExecReport) == 32, "ExecReport should be 32 bytes");
 static_assert(std::is_trivially_copyable_v<ExecReport>);
 
 // Optional envelope carrying sequence and TSC metadata through SPSC queues.
-// Hot 32-byte payload placed first to eliminate internal alignment padding.
+// Fits in a single 64-byte cache line with zero padding waste.
 struct alignas(64) WireOrderMsg {
-    OrderCommand cmd{};              // offset 0..31  (32B)
-    uint64_t     seq         = 0;    // offset 32..39 (8B)
-    uint64_t     enqueue_tsc = 0;    // offset 40..47 (8B)
-    uint8_t      pad[16]{};          // offset 48..63 (16B)
+    OrderCommand cmd{};              // offset 0..39  (40B)
+    uint64_t     seq         = 0;    // offset 40..47 (8B)
+    uint64_t     enqueue_tsc = 0;    // offset 48..55 (8B)
+    uint8_t      pad[8]{};           // offset 56..63 (8B)
 };
 static_assert(sizeof(WireOrderMsg) == 64);
 static_assert(std::is_trivially_copyable_v<WireOrderMsg>);
